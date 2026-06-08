@@ -10,7 +10,7 @@ import type {
 type OpenCv = Record<string, any>;
 
 let openCvPromise: Promise<OpenCv> | null = null;
-const MAX_ANALYSIS_DIMENSION = 1600;
+const MAX_ANALYSIS_DIMENSION = 1100;
 const OPENCV_READY_TIMEOUT_MS = 15000;
 
 type CanvasSource = {
@@ -265,6 +265,463 @@ function buildFallbackCircle(imageWidth: number, imageHeight: number): CircleRef
   };
 }
 
+function getBrightness(data: Uint8ClampedArray, pixelOffset: number): number {
+  return (
+    data[pixelOffset] * 0.299 +
+    data[pixelOffset + 1] * 0.587 +
+    data[pixelOffset + 2] * 0.114
+  );
+}
+
+function detectReferenceCircleFromCanvas(
+  imageData: ImageData,
+  imageWidth: number,
+  imageHeight: number,
+): CircleReference | null {
+  const { data } = imageData;
+  const totalPixels = imageWidth * imageHeight;
+  const darkMask = new Uint8Array(totalPixels);
+  const minDimension = Math.min(imageWidth, imageHeight);
+  const minimumCircleWidth = minDimension * 0.46;
+  const queue = new Int32Array(totalPixels);
+
+  for (let pixelIndex = 0; pixelIndex < totalPixels; pixelIndex += 1) {
+    const offset = pixelIndex * 4;
+    const brightness = getBrightness(data, offset);
+
+    if (brightness < 82) {
+      darkMask[pixelIndex] = 1;
+    }
+  }
+
+  let bestCircle:
+    | (CircleReference & { componentArea: number; boxWidth: number; boxHeight: number })
+    | null = null;
+
+  for (let pixelIndex = 0; pixelIndex < totalPixels; pixelIndex += 1) {
+    if (!darkMask[pixelIndex]) {
+      continue;
+    }
+
+    let head = 0;
+    let tail = 0;
+    let area = 0;
+    let minX = imageWidth;
+    let minY = imageHeight;
+    let maxX = 0;
+    let maxY = 0;
+
+    darkMask[pixelIndex] = 0;
+    queue[tail] = pixelIndex;
+    tail += 1;
+
+    while (head < tail) {
+      const current = queue[head];
+      head += 1;
+      area += 1;
+
+      const x = current % imageWidth;
+      const y = Math.floor(current / imageWidth);
+
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+
+      const left = current - 1;
+      const right = current + 1;
+      const up = current - imageWidth;
+      const down = current + imageWidth;
+
+      if (x > 0 && darkMask[left]) {
+        darkMask[left] = 0;
+        queue[tail] = left;
+        tail += 1;
+      }
+      if (x < imageWidth - 1 && darkMask[right]) {
+        darkMask[right] = 0;
+        queue[tail] = right;
+        tail += 1;
+      }
+      if (y > 0 && darkMask[up]) {
+        darkMask[up] = 0;
+        queue[tail] = up;
+        tail += 1;
+      }
+      if (y < imageHeight - 1 && darkMask[down]) {
+        darkMask[down] = 0;
+        queue[tail] = down;
+        tail += 1;
+      }
+    }
+
+    const boxWidth = maxX - minX + 1;
+    const boxHeight = maxY - minY + 1;
+    const ratio = boxWidth / Math.max(1, boxHeight);
+    const isLargeCircleCandidate =
+      boxWidth >= minimumCircleWidth &&
+      boxHeight >= minimumCircleWidth * 0.72 &&
+      ratio >= 0.72 &&
+      ratio <= 1.38;
+
+    if (!isLargeCircleCandidate) {
+      continue;
+    }
+
+    const diameterPx = (boxWidth + boxHeight) / 2;
+    const candidate = {
+      centerX: (minX + maxX) / 2,
+      centerY: (minY + maxY) / 2,
+      radiusPx: diameterPx / 2,
+      diameterPx,
+      source: "automatic" as const,
+      confidence: 0.78,
+      componentArea: area,
+      boxWidth,
+      boxHeight,
+    };
+
+    if (
+      !bestCircle ||
+      candidate.diameterPx > bestCircle.diameterPx ||
+      candidate.componentArea > bestCircle.componentArea
+    ) {
+      bestCircle = candidate;
+    }
+  }
+
+  if (!bestCircle) {
+    return null;
+  }
+
+  const { componentArea: _componentArea, boxWidth: _boxWidth, boxHeight: _boxHeight, ...circle } =
+    bestCircle;
+
+  return circle;
+}
+
+function estimatePaperBrightness(
+  imageData: ImageData,
+  circle: CircleReference,
+): number {
+  const { data, width, height } = imageData;
+  const histogram = new Uint32Array(256);
+  const innerRadius = circle.radiusPx * 0.86;
+  const innerRadiusSquared = innerRadius * innerRadius;
+  const minX = Math.max(0, Math.floor(circle.centerX - innerRadius));
+  const maxX = Math.min(width - 1, Math.ceil(circle.centerX + innerRadius));
+  const minY = Math.max(0, Math.floor(circle.centerY - innerRadius));
+  const maxY = Math.min(height - 1, Math.ceil(circle.centerY + innerRadius));
+  let samples = 0;
+
+  for (let y = minY; y <= maxY; y += 2) {
+    const dy = y - circle.centerY;
+
+    for (let x = minX; x <= maxX; x += 2) {
+      const dx = x - circle.centerX;
+
+      if (dx * dx + dy * dy > innerRadiusSquared) {
+        continue;
+      }
+
+      const pixelIndex = y * width + x;
+      const brightness = Math.round(getBrightness(data, pixelIndex * 4));
+
+      histogram[brightness] += 1;
+      samples += 1;
+    }
+  }
+
+  if (samples === 0) {
+    return 220;
+  }
+
+  const target = samples * 0.78;
+  let accumulated = 0;
+
+  for (let brightness = 0; brightness < histogram.length; brightness += 1) {
+    accumulated += histogram[brightness];
+
+    if (accumulated >= target) {
+      return brightness;
+    }
+  }
+
+  return 220;
+}
+
+function buildParticleMask(
+  imageData: ImageData,
+  circle: CircleReference,
+): Uint8Array {
+  const { data, width, height } = imageData;
+  const totalPixels = width * height;
+  const mask = new Uint8Array(totalPixels);
+  const paperBrightness = estimatePaperBrightness(imageData, circle);
+  const brightnessLimit = Math.max(130, Math.min(222, paperBrightness - 18));
+  const innerRadius = Math.max(1, circle.radiusPx - Math.max(6, circle.radiusPx * 0.025));
+  const innerRadiusSquared = innerRadius * innerRadius;
+  const minX = Math.max(0, Math.floor(circle.centerX - innerRadius));
+  const maxX = Math.min(width - 1, Math.ceil(circle.centerX + innerRadius));
+  const minY = Math.max(0, Math.floor(circle.centerY - innerRadius));
+  const maxY = Math.min(height - 1, Math.ceil(circle.centerY + innerRadius));
+
+  for (let y = minY; y <= maxY; y += 1) {
+    const dy = y - circle.centerY;
+
+    for (let x = minX; x <= maxX; x += 1) {
+      const dx = x - circle.centerX;
+
+      if (dx * dx + dy * dy > innerRadiusSquared) {
+        continue;
+      }
+
+      const pixelIndex = y * width + x;
+      const offset = pixelIndex * 4;
+      const red = data[offset];
+      const green = data[offset + 1];
+      const blue = data[offset + 2];
+      const brightness = red * 0.299 + green * 0.587 + blue * 0.114;
+      const maxChannel = Math.max(red, green, blue);
+      const minChannel = Math.min(red, green, blue);
+      const chroma = maxChannel - minChannel;
+      const warmSand = red > blue + 8 && green > blue + 2 && red > 80;
+      const darkerThanPaper = brightness < brightnessLimit;
+      const coloredGrain = chroma > 15 && brightness < paperBrightness + 3 && warmSand;
+      const darkGrain = brightness < 145 && chroma > 8;
+
+      if (darkerThanPaper || coloredGrain || darkGrain) {
+        mask[pixelIndex] = 1;
+      }
+    }
+  }
+
+  return mask;
+}
+
+function extractParticlesFromMask(
+  mask: Uint8Array,
+  imageWidth: number,
+  imageHeight: number,
+  circle: CircleReference,
+  scaleMmPerPixel: number,
+  minimumAreaPx: number,
+): Particle[] {
+  const totalPixels = imageWidth * imageHeight;
+  const queue = new Int32Array(totalPixels);
+  const particles: Particle[] = [];
+
+  for (let pixelIndex = 0; pixelIndex < totalPixels; pixelIndex += 1) {
+    if (!mask[pixelIndex]) {
+      continue;
+    }
+
+    let head = 0;
+    let tail = 0;
+    let areaPx = 0;
+    let perimeterPx = 0;
+    let sumX = 0;
+    let sumY = 0;
+
+    mask[pixelIndex] = 0;
+    queue[tail] = pixelIndex;
+    tail += 1;
+
+    while (head < tail) {
+      const current = queue[head];
+      head += 1;
+      areaPx += 1;
+
+      const x = current % imageWidth;
+      const y = Math.floor(current / imageWidth);
+
+      sumX += x;
+      sumY += y;
+
+      const neighbors = [
+        x > 0 ? current - 1 : -1,
+        x < imageWidth - 1 ? current + 1 : -1,
+        y > 0 ? current - imageWidth : -1,
+        y < imageHeight - 1 ? current + imageWidth : -1,
+      ];
+
+      for (const neighbor of neighbors) {
+        if (neighbor < 0) {
+          perimeterPx += 1;
+          continue;
+        }
+
+        if (mask[neighbor]) {
+          mask[neighbor] = 0;
+          queue[tail] = neighbor;
+          tail += 1;
+        } else {
+          perimeterPx += 1;
+        }
+      }
+    }
+
+    if (areaPx < minimumAreaPx) {
+      continue;
+    }
+
+    const centroidX = sumX / areaPx;
+    const centroidY = sumY / areaPx;
+
+    if (!isInsideCircle({ x: centroidX, y: centroidY }, circle)) {
+      continue;
+    }
+
+    const equivalentDiameterPx = Math.sqrt((4 * areaPx) / Math.PI);
+    const equivalentDiameterMm = equivalentDiameterPx * scaleMmPerPixel;
+    const areaMm2 = areaPx * scaleMmPerPixel * scaleMmPerPixel;
+    const range = classifyDiameter(equivalentDiameterMm);
+
+    particles.push({
+      id: particles.length + 1,
+      areaPx,
+      areaMm2,
+      perimeterPx,
+      equivalentDiameterPx,
+      equivalentDiameterMm,
+      centroidX,
+      centroidY,
+      rangeId: range.id,
+      rangeName: range.name,
+      rangeLabel: range.label,
+    });
+  }
+
+  return particles;
+}
+
+function createCanvasAnnotatedImage(
+  sourceCanvas: HTMLCanvasElement,
+  circle: CircleReference,
+  particles: Particle[],
+): string {
+  const canvas = document.createElement("canvas");
+  canvas.width = sourceCanvas.width;
+  canvas.height = sourceCanvas.height;
+
+  const context = canvas.getContext("2d");
+
+  if (!context) {
+    return sourceCanvas.toDataURL("image/png");
+  }
+
+  context.drawImage(sourceCanvas, 0, 0);
+  context.lineWidth = Math.max(3, canvas.width / 260);
+  context.strokeStyle = "#22d3ee";
+  context.setLineDash([14, 10]);
+  context.beginPath();
+  context.arc(circle.centerX, circle.centerY, circle.radiusPx, 0, Math.PI * 2);
+  context.stroke();
+  context.setLineDash([]);
+
+  context.fillStyle = "rgba(250, 204, 21, 0.58)";
+  context.strokeStyle = "rgba(15, 23, 42, 0.72)";
+  context.lineWidth = 1;
+
+  for (const particle of particles) {
+    const radius = Math.max(1.5, Math.min(8, particle.equivalentDiameterPx / 2));
+    context.beginPath();
+    context.arc(particle.centroidX, particle.centroidY, radius, 0, Math.PI * 2);
+    context.fill();
+    context.stroke();
+  }
+
+  return canvas.toDataURL("image/png");
+}
+
+async function analyzeImageWithCanvas(
+  imageSrc: string,
+  options: AnalysisOptions = {},
+): Promise<AnalysisResult> {
+  const image = await loadImage(imageSrc);
+  const { canvas: sourceCanvas, scale: canvasScale } = drawImageToCanvas(image);
+  const canvasOptions = scaleOptionsToCanvas(options, canvasScale);
+  const context = sourceCanvas.getContext("2d");
+
+  if (!context) {
+    throw new Error("Canvas 2D nao esta disponivel neste navegador.");
+  }
+
+  const notes: string[] = [
+    "Analise executada no modo seguro em Canvas para evitar travamento do OpenCV.js no navegador.",
+  ];
+
+  if (canvasScale < 1) {
+    notes.push(
+      `A imagem foi reduzida para ${sourceCanvas.width} x ${sourceCanvas.height} px durante o processamento para manter a resposta do navegador.`,
+    );
+  }
+
+  const imageData = context.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+  const manualCircle = resolveManualCircle(sourceCanvas.width, sourceCanvas.height, canvasOptions);
+  const detectedCircle =
+    manualCircle ?? detectReferenceCircleFromCanvas(imageData, sourceCanvas.width, sourceCanvas.height);
+  const circle = detectedCircle ?? buildFallbackCircle(sourceCanvas.width, sourceCanvas.height);
+
+  if (circle.source === "estimated-fallback") {
+    notes.push(
+      "A deteccao automatica do circulo nao foi conclusiva; marque dois pontos opostos do circulo para melhorar a escala.",
+    );
+  }
+
+  if (circle.source === "manual-diameter") {
+    notes.push(
+      "Como apenas o diametro foi informado, o circulo foi considerado centralizado na imagem.",
+    );
+  }
+
+  const scaleMmPerPixel = 200 / circle.diameterPx;
+  const minimumAreaPx =
+    canvasOptions.minAreaPx ?? Math.max(3, Math.round(circle.diameterPx / 240));
+  const particleMask = buildParticleMask(imageData, circle);
+  const particles = extractParticlesFromMask(
+    particleMask,
+    sourceCanvas.width,
+    sourceCanvas.height,
+    circle,
+    scaleMmPerPixel,
+    minimumAreaPx,
+  );
+  const diametersPx = particles.map((particle) => particle.equivalentDiameterPx);
+  const diametersMm = particles.map((particle) => particle.equivalentDiameterMm);
+  const areasPx = particles.map((particle) => particle.areaPx);
+  const areasMm2 = particles.map((particle) => particle.areaMm2);
+  const sortedByDiameter = [...particles].sort(
+    (a, b) => a.equivalentDiameterMm - b.equivalentDiameterMm,
+  );
+
+  if (particles.length === 0) {
+    notes.push(
+      "Nenhuma particula passou pelos filtros minimos. Tente marcar manualmente o circulo e usar uma imagem com mais contraste.",
+    );
+  }
+
+  return {
+    particles,
+    ranges: buildGranulometryDistribution(particles),
+    totalParticles: particles.length,
+    averageAreaPx: average(areasPx),
+    averageAreaMm2: average(areasMm2),
+    averageDiameterPx: average(diametersPx),
+    averageDiameterMm: average(diametersMm),
+    minDiameterMm: sortedByDiameter[0]?.equivalentDiameterMm ?? 0,
+    maxDiameterMm: sortedByDiameter[sortedByDiameter.length - 1]?.equivalentDiameterMm ?? 0,
+    smallestParticle: sortedByDiameter[0] ?? null,
+    largestParticle: sortedByDiameter[sortedByDiameter.length - 1] ?? null,
+    circle,
+    scaleMmPerPixel,
+    imageWidth: sourceCanvas.width,
+    imageHeight: sourceCanvas.height,
+    annotatedImageUrl: createCanvasAnnotatedImage(sourceCanvas, circle, particles),
+    processingNotes: notes,
+  };
+}
+
 function isInsideCircle(point: Point2D, circle: CircleReference): boolean {
   return distanceBetween(point, { x: circle.centerX, y: circle.centerY }) <= circle.radiusPx;
 }
@@ -279,6 +736,8 @@ export async function analyzeImage(
   imageSrc: string,
   options: AnalysisOptions = {},
 ): Promise<AnalysisResult> {
+  return analyzeImageWithCanvas(imageSrc, options);
+
   const cv = await loadOpenCv();
   const image = await loadImage(imageSrc);
   const { canvas: sourceCanvas, scale: canvasScale } = drawImageToCanvas(image);

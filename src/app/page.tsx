@@ -134,6 +134,7 @@ export default function Home() {
   const [selectedPoints, setSelectedPoints] = useState<Point2D[]>([]);
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisStatus, setAnalysisStatus] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -157,6 +158,7 @@ export default function Home() {
     setSelectedPoints([]);
     setManualDiameterPx("");
     setResult(null);
+    setAnalysisStatus("");
     setError(null);
   }
 
@@ -165,6 +167,7 @@ export default function Home() {
       currentPoints.length >= 2 ? [point] : [...currentPoints, point],
     );
     setResult(null);
+    setAnalysisStatus("");
     setError(null);
   }
 
@@ -174,9 +177,15 @@ export default function Home() {
     }
 
     setIsAnalyzing(true);
+    setAnalysisStatus("Preparando imagem e calibracao...");
     setError(null);
 
     try {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+
+      setAnalysisStatus("Segmentando graos dentro do circulo...");
       await new Promise<void>((resolve) => {
         requestAnimationFrame(() => resolve());
       });
@@ -188,6 +197,7 @@ export default function Home() {
           Number.isFinite(parsedDiameter) && parsedDiameter > 0 ? parsedDiameter : null,
       });
 
+      setAnalysisStatus("Finalizando resultados...");
       setResult(analysis);
     } catch (analysisError) {
       setResult(null);
@@ -198,6 +208,7 @@ export default function Home() {
       );
     } finally {
       setIsAnalyzing(false);
+      setAnalysisStatus("");
     }
   }
 
@@ -408,6 +419,7 @@ export default function Home() {
           <AnalysisPanel
             imageLoaded={Boolean(imageUrl)}
             isAnalyzing={isAnalyzing}
+            analysisStatus={analysisStatus}
             manualDiameterPx={manualDiameterPx}
             selectedPoints={selectedPoints}
             result={result}

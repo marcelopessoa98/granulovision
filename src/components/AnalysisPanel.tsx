@@ -13,6 +13,7 @@ import type { AnalysisResult, Point2D } from "@/lib/types";
 type AnalysisPanelProps = {
   imageLoaded: boolean;
   isAnalyzing: boolean;
+  analysisStatus: string;
   manualDiameterPx: string;
   selectedPoints: Point2D[];
   result: AnalysisResult | null;
@@ -30,6 +31,7 @@ function formatMetric(value: number, fractionDigits = 2): string {
 export function AnalysisPanel({
   imageLoaded,
   isAnalyzing,
+  analysisStatus,
   manualDiameterPx,
   selectedPoints,
   result,
@@ -120,6 +122,12 @@ export function AnalysisPanel({
           )}
           {isAnalyzing ? "Processando..." : "Analisar imagem"}
         </button>
+
+        {isAnalyzing ? (
+          <div className="rounded-md border border-cyan-300/20 bg-cyan-300/10 px-3 py-2 text-sm text-cyan-100">
+            {analysisStatus || "Preparando analise local..."}
+          </div>
+        ) : null}
       </div>
 
       {result ? (
