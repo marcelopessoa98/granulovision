@@ -10,6 +10,76 @@ import type {
 type OpenCv = Record<string, any>;
 
 let openCvPromise: Promise<OpenCv> | null = null;
+const MAX_ANALYSIS_DIMENSION = 1600;
+const OPENCV_READY_TIMEOUT_MS = 15000;
+
+type CanvasSource = {
+  canvas: HTMLCanvasElement;
+  scale: number;
+};
+
+function isOpenCvReady(cv: OpenCv): boolean {
+  if (!cv?.Mat || !cv.imread || !cv.Mat?.zeros) {
+    return false;
+  }
+
+  try {
+    const probe = new cv.Mat(1, 1, cv.CV_8UC1);
+    probe.delete();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function waitForOpenCvRuntime(cv: OpenCv): Promise<OpenCv> {
+  if (isOpenCvReady(cv)) {
+    return Promise.resolve(cv);
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let intervalId: number | undefined;
+    const startedAt = Date.now();
+    const previousInitializer = cv.onRuntimeInitialized;
+
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+
+      if (isOpenCvReady(cv)) {
+        settled = true;
+        if (intervalId !== undefined) {
+          window.clearInterval(intervalId);
+        }
+        resolve(cv);
+      }
+    };
+
+    intervalId = window.setInterval(() => {
+      if (Date.now() - startedAt > OPENCV_READY_TIMEOUT_MS) {
+        settled = true;
+        window.clearInterval(intervalId);
+        reject(
+          new Error(
+            "OpenCV.js demorou para inicializar. Recarregue a página e tente uma imagem menor.",
+          ),
+        );
+        return;
+      }
+
+      finish();
+    }, 100);
+
+    cv.onRuntimeInitialized = () => {
+      if (typeof previousInitializer === "function") {
+        previousInitializer();
+      }
+      finish();
+    };
+  });
+}
 
 async function loadOpenCv(): Promise<OpenCv> {
   if (typeof window === "undefined") {
@@ -17,26 +87,17 @@ async function loadOpenCv(): Promise<OpenCv> {
   }
 
   if (!openCvPromise) {
-    openCvPromise = import("@techstark/opencv-js").then(async (module) => {
-      const candidate = (module as { default?: unknown }).default ?? module;
-      const cv = candidate as OpenCv;
+    openCvPromise = import("@techstark/opencv-js")
+      .then(async (module) => {
+        const candidate = (module as { default?: unknown }).default ?? module;
+        const cv = candidate as OpenCv;
 
-      if (cv.Mat && cv.imread) {
-        return cv;
-      }
-
-      await new Promise<void>((resolve) => {
-        const previousInitializer = cv.onRuntimeInitialized;
-        cv.onRuntimeInitialized = () => {
-          if (typeof previousInitializer === "function") {
-            previousInitializer();
-          }
-          resolve();
-        };
+        return waitForOpenCvRuntime(cv);
+      })
+      .catch((error) => {
+        openCvPromise = null;
+        throw error;
       });
-
-      return cv;
-    });
   }
 
   return openCvPromise;
@@ -52,10 +113,15 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function drawImageToCanvas(image: HTMLImageElement): HTMLCanvasElement {
+function drawImageToCanvas(image: HTMLImageElement): CanvasSource {
+  const largestDimension = Math.max(image.naturalWidth, image.naturalHeight);
+  const scale =
+    largestDimension > MAX_ANALYSIS_DIMENSION
+      ? MAX_ANALYSIS_DIMENSION / largestDimension
+      : 1;
   const canvas = document.createElement("canvas");
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
+  canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
 
   const context = canvas.getContext("2d");
 
@@ -63,8 +129,24 @@ function drawImageToCanvas(image: HTMLImageElement): HTMLCanvasElement {
     throw new Error("Canvas 2D não está disponível neste navegador.");
   }
 
-  context.drawImage(image, 0, 0);
-  return canvas;
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return { canvas, scale };
+}
+
+function scaleOptionsToCanvas(
+  options: AnalysisOptions,
+  scale: number,
+): AnalysisOptions {
+  return {
+    ...options,
+    manualDiameterPx: options.manualDiameterPx
+      ? options.manualDiameterPx * scale
+      : options.manualDiameterPx,
+    manualCirclePoints: options.manualCirclePoints?.map((point) => ({
+      x: point.x * scale,
+      y: point.y * scale,
+    })),
+  };
 }
 
 function distanceBetween(pointA: Point2D, pointB: Point2D): number {
@@ -199,8 +281,15 @@ export async function analyzeImage(
 ): Promise<AnalysisResult> {
   const cv = await loadOpenCv();
   const image = await loadImage(imageSrc);
-  const sourceCanvas = drawImageToCanvas(image);
+  const { canvas: sourceCanvas, scale: canvasScale } = drawImageToCanvas(image);
+  const canvasOptions = scaleOptionsToCanvas(options, canvasScale);
   const notes: string[] = [];
+
+  if (canvasScale < 1) {
+    notes.push(
+      `A imagem foi reduzida para ${sourceCanvas.width} x ${sourceCanvas.height} px durante o processamento para evitar travamentos no navegador.`,
+    );
+  }
 
   const src = cv.imread(sourceCanvas);
   const gray = new cv.Mat();
@@ -218,7 +307,7 @@ export async function analyzeImage(
     cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
     cv.GaussianBlur(gray, blurred, new cv.Size(5, 5), 0, 0, cv.BORDER_DEFAULT);
 
-    const manualCircle = resolveManualCircle(src.cols, src.rows, options);
+    const manualCircle = resolveManualCircle(src.cols, src.rows, canvasOptions);
     const detectedCircle = manualCircle ?? detectReferenceCircle(cv, gray, src.cols, src.rows);
     const circle = detectedCircle ?? buildFallbackCircle(src.cols, src.rows);
 
@@ -235,7 +324,8 @@ export async function analyzeImage(
     }
 
     const scaleMmPerPixel = 200 / circle.diameterPx;
-    const minimumAreaPx = options.minAreaPx ?? Math.max(8, Math.round(circle.diameterPx / 140));
+    const minimumAreaPx =
+      canvasOptions.minAreaPx ?? Math.max(8, Math.round(circle.diameterPx / 140));
 
     // Segmentação inicial para areia escura sobre fundo claro/fosco.
     cv.threshold(blurred, binary, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU);

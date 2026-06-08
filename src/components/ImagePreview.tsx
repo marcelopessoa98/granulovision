@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Circle, Eraser, ImageIcon, ScanSearch } from "lucide-react";
 import type { CircleReference, Point2D } from "@/lib/types";
 
@@ -25,6 +25,7 @@ export function ImagePreview({
   const [naturalSize, setNaturalSize] = useState({ width: 0, height: 0 });
   const [showAnnotated, setShowAnnotated] = useState(false);
   const displaySrc = showAnnotated && annotatedImageUrl ? annotatedImageUrl : imageUrl;
+  const isShowingAnnotated = Boolean(showAnnotated && annotatedImageUrl);
   const manualCircle = useMemo(() => {
     if (selectedPoints.length !== 2) {
       return null;
@@ -40,10 +41,16 @@ export function ImagePreview({
     };
   }, [selectedPoints]);
 
+  useEffect(() => {
+    if (annotatedImageUrl) {
+      setShowAnnotated(true);
+    }
+  }, [annotatedImageUrl]);
+
   function handleImageClick(event: React.MouseEvent<HTMLImageElement>) {
     const image = imageRef.current;
 
-    if (!image || !naturalSize.width || !naturalSize.height || showAnnotated) {
+    if (!image || !naturalSize.width || !naturalSize.height || isShowingAnnotated) {
       return;
     }
 
@@ -108,7 +115,7 @@ export function ImagePreview({
               src={displaySrc}
               alt="Pré-visualização da amostra"
               className={`h-auto max-h-[62vh] w-full object-contain ${
-                showAnnotated ? "cursor-default" : "cursor-crosshair"
+                isShowingAnnotated ? "cursor-default" : "cursor-crosshair"
               }`}
               onClick={handleImageClick}
               onLoad={(event) => {
@@ -125,7 +132,7 @@ export function ImagePreview({
                 viewBox={`0 0 ${naturalSize.width} ${naturalSize.height}`}
                 preserveAspectRatio="xMidYMid meet"
               >
-                {circle ? (
+                {isShowingAnnotated && circle ? (
                   <circle
                     cx={circle.centerX}
                     cy={circle.centerY}
@@ -136,7 +143,7 @@ export function ImagePreview({
                     strokeWidth={Math.max(3, naturalSize.width / 360)}
                   />
                 ) : null}
-                {manualCircle ? (
+                {!isShowingAnnotated && manualCircle ? (
                   <circle
                     cx={manualCircle.centerX}
                     cy={manualCircle.centerY}
@@ -146,7 +153,7 @@ export function ImagePreview({
                     strokeWidth={Math.max(3, naturalSize.width / 420)}
                   />
                 ) : null}
-                {selectedPoints.map((point, index) => (
+                {!isShowingAnnotated && selectedPoints.map((point, index) => (
                   <g key={`${point.x}-${point.y}-${index}`}>
                     <circle
                       cx={point.x}

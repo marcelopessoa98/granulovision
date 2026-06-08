@@ -177,6 +177,10 @@ export default function Home() {
     setError(null);
 
     try {
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+
       const parsedDiameter = Number(manualDiameterPx.replace(",", "."));
       const analysis = await analyzeImage(imageUrl, {
         manualCirclePoints: selectedPoints.length === 2 ? selectedPoints : undefined,
